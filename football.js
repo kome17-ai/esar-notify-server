@@ -147,4 +147,5 @@ router.get('/fixtures/:league', async (req, res) => {
   } catch (e) { fail(res, e); }
 });
 
+router.core = { api, slim, status };
 module.exports = router;

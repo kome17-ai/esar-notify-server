@@ -173,4 +173,5 @@ await snap.ref.child("sent").set(true);    }
 });
 
 const PORT = process.env.PORT || 3000;
+const notifier = require('./notifier'); app.use('/notifier', notifier.router); notifier.start();
 app.listen(PORT, () => console.log("Server listening on port " + PORT));
