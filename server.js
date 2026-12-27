@@ -11,6 +11,7 @@ admin.initializeApp({
 
 const db = admin.database();
 const app = express();
+app.use((req,res,next)=>{res.set('Access-Control-Allow-Origin','*');res.set('Access-Control-Allow-Headers','Content-Type, Authorization');res.set('Access-Control-Allow-Methods','GET, POST, OPTIONS');if(req.method==='OPTIONS')return res.sendStatus(204);next();});
 app.use('/ai', require('./ai'));
 app.use('/auth', require('./auth'));
 app.use('/football', require('./football'));
