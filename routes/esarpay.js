@@ -11,6 +11,35 @@ const admin = require('firebase-admin');
 
 function db() { return admin.database(); }
 
+const MAX_AMOUNT = 100000000;
+const round2 = n => Math.round(n * 100) / 100;
+
+// Returns a positive number with at most 2 decimals, or 0 when the value is not acceptable.
+// A text such as "500" is converted to a number so it can never be glued onto a balance.
+function amountOf(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return 0;
+  const n = round2(Number(value));
+  return Number.isFinite(n) && n > 0 && n <= MAX_AMOUNT ? n : 0;
+}
+
+const validUid = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
+
+// Takes money from a balance. Returns false when there is not enough.
+async function takeMoney(ref, amount) {
+  let enough = false;
+  const result = await ref.transaction(current => {
+    enough = false;
+    if (current === null) return current; // not read from the database yet
+    const balance = Number(current) || 0;
+    if (balance < amount) return;
+    enough = true;
+    return round2(balance - amount);
+  });
+  return result.committed && enough;
+}
+
+const addMoney = (ref, amount) => ref.transaction(current => round2((Number(current) || 0) + amount));
+
 // Verifies the request actually came from a signed-in ESAR user.
 // The app must send: Authorization: Bearer <Firebase ID token>
 async function requireAuth(req, res, next) {
@@ -38,8 +67,9 @@ router.get('/balance', requireAuth, async (req, res) => {
 // "initialize payment" API and return their real checkout link/reference
 // instead of the placeholder below.
 router.post('/deposit/initiate', requireAuth, async (req, res) => {
-  const { amount, currency } = req.body;
-  if (!amount || amount <= 0) return res.status(400).json({ error: 'invalid amount' });
+  const { currency } = req.body;
+  const amount = amountOf(req.body.amount);
+  if (!amount) return res.status(400).json({ error: 'invalid amount' });
 
   const ref = db().ref(`/users/${req.uid}/esarPay/transactions`).push();
   const txn = {
@@ -75,16 +105,12 @@ return res.status(503).json({error:'Provider transaction verification is not imp
 });
 // POST /esarpay/withdraw/initiate  { amount, methodId }
 router.post('/withdraw/initiate', requireAuth, async (req, res) => {
-  const { amount, methodId } = req.body;
-  if (!amount || amount <= 0) return res.status(400).json({ error: 'invalid amount' });
+  const methodId = String(req.body.methodId || '').slice(0, 128);
+  const amount = amountOf(req.body.amount);
+  if (!amount) return res.status(400).json({ error: 'invalid amount' });
 
   const balanceRef = db().ref(`/users/${req.uid}/esarPay/balance`);
-  const result = await balanceRef.transaction(current => {
-    if ((current || 0) < amount) return; // abort — insufficient funds
-    return current - amount;
-  });
-
-  if (!result.committed) {
+  if (!(await takeMoney(balanceRef, amount))) {
     return res.status(400).json({ error: 'insufficient balance' });
   }
 
@@ -105,22 +131,27 @@ router.post('/withdraw/initiate', requireAuth, async (req, res) => {
 // Atomic transfer — both balances update together via Firebase transactions,
 // so money can never be "lost" or duplicated between two users.
 router.post('/send', requireAuth, async (req, res) => {
-  const { toUid, amount, note } = req.body;
-  if (!toUid || !amount || amount <= 0) return res.status(400).json({ error: 'invalid request' });
+  const { toUid } = req.body;
+  const note = String(req.body.note || '').slice(0, 200);
+  const amount = amountOf(req.body.amount);
+  if (!validUid(toUid) || !amount) return res.status(400).json({ error: 'invalid request' });
   if (toUid === req.uid) return res.status(400).json({ error: 'cannot send to yourself' });
+  if (!(await db().ref(`/users/${toUid}`).once('value')).exists()) {
+    return res.status(404).json({ error: 'user not found' });
+  }
 
   const senderRef = db().ref(`/users/${req.uid}/esarPay/balance`);
-  const result = await senderRef.transaction(current => {
-    if ((current || 0) < amount) return;
-    return current - amount;
-  });
-
-  if (!result.committed) {
+  if (!(await takeMoney(senderRef, amount))) {
     return res.status(400).json({ error: 'insufficient balance' });
   }
 
-  const receiverRef = db().ref(`/users/${toUid}/esarPay/balance`);
-  await receiverRef.transaction(current => (current || 0) + amount);
+  try {
+    await addMoney(db().ref(`/users/${toUid}/esarPay/balance`), amount);
+  } catch (e) {
+    console.error('Send failed, returning money:', req.uid, toUid, amount, e.message);
+    await addMoney(senderRef, amount);
+    return res.status(500).json({ error: 'send failed' });
+  }
 
   const senderTxn = db().ref(`/users/${req.uid}/esarPay/transactions`).push();
   await senderTxn.set({ id: senderTxn.key, type: 'send', toUid, amount, note: note || '', status: 'completed', time: Date.now() });
@@ -143,8 +174,10 @@ router.get('/transactions', requireAuth, async (req, res) => {
 // POST /esarpay/request  { toUid, amount, reason }
 // Just creates a notification for the other user — never touches balance.
 router.post('/request', requireAuth, async (req, res) => {
-  const { toUid, amount, reason } = req.body;
-  if (!toUid || !amount || amount <= 0) return res.status(400).json({ error: 'invalid request' });
+  const { toUid } = req.body;
+  const reason = String(req.body.reason || '').slice(0, 200);
+  const amount = amountOf(req.body.amount);
+  if (!validUid(toUid) || !amount) return res.status(400).json({ error: 'invalid request' });
 
   const requesterSnap = await db().ref(`/users/${req.uid}/fullName`).once('value');
   const ref = db().ref(`/notifications/${toUid}`).push();

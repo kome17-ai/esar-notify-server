@@ -33,6 +33,8 @@ async function walletChange(uid,key,change,entry){
   const ref=db().ref('/users/'+uid+'/esarPay');
   let error=null;
   const result=await ref.transaction(w=>{
+    error=null;
+    if(w===null&&change<0)return w;
     w=w&&typeof w==='object'?w:{};
     w.balance=num(w.balance);
     w.transactions=w.transactions&&typeof w.transactions==='object'?w.transactions:{};
@@ -46,14 +48,17 @@ async function walletChange(uid,key,change,entry){
   });
   if(error)throw new Error(error);
   if(!result.committed)throw new Error('wallet_update_failed');
+  const saved=result.snapshot.val();
+  if(change<0&&!(saved&&saved.marketplaceLedger&&saved.marketplaceLedger[key]))throw new Error('insufficient_balance');
   return result.snapshot.val();
 }
 
 async function earnedAmount(uid){
-  const [u,p]=await Promise.all([db().ref('/users/'+uid).once('value'),db().ref('/posts').once('value')]);
+  const [u,p,f]=await Promise.all([db().ref('/users/'+uid).once('value'),db().ref('/posts').once('value'),db().ref('/following').once('value')]);
   if(!u.exists())return 0;
-  const user=u.val()||{};
-  const followers=user.followersCount!=null&&Number.isFinite(Number(user.followersCount))?Number(user.followersCount):Object.keys(user.followers||{}).length;
+  // Count the accounts that really follow this user. Numbers stored on the profile can be edited by its owner.
+  let followers=0;
+  f.forEach(c=>{const x=c.val();if(c.key!==uid&&x&&x[uid])followers++;return false;});
   let views=0,inter=0;
   p.forEach(c=>{
     const x=c.val()||{};
@@ -92,6 +97,9 @@ router.post('/payout',requireAuth,rateLimit,async(req,res)=>{
     await walletChange(PLATFORM_UID,key+'_debit',-amount,{orderId:uid,type:'creator_payout_out',description:'Creator payout'});
     debited=true;
     await walletChange(uid,key+'_credit',amount,{orderId:uid,type:'creator_earnings',description:'Creator earnings payout'});
+    // Total shown by the app and the website. The money is already paid, so a failure here is only logged.
+    await db().ref('/users/'+uid+'/earnings').transaction(v=>Math.round((num(v)+amount)*100)/100)
+      .catch(e=>console.error('Earnings total not updated:',uid,amount,e.message));
     res.json({ok:true,message:'Payout completed',amount});
   }catch(e){
     console.error('Creator payout error:',uid,key,debited?'DEBITED':'',e.message);

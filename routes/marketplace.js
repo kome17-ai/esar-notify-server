@@ -16,6 +16,8 @@ async function walletChange(uid,key,change,entry){
   const ref=db().ref('/users/'+uid+'/esarPay');
   let error=null;
   const result=await ref.transaction(w=>{
+    error=null;
+    if(w===null&&change<0)return w;
     w=w&&typeof w==='object'?w:{};
     w.balance=num(w.balance||0);
     w.transactions=w.transactions&&typeof w.transactions==='object'?w.transactions:{};
@@ -29,6 +31,8 @@ async function walletChange(uid,key,change,entry){
   });
   if(error)throw new Error(error);
   if(!result.committed)throw new Error('wallet_update_failed');
+  const saved=result.snapshot.val();
+  if(change<0&&!(saved&&saved.marketplaceLedger&&saved.marketplaceLedger[key]))throw new Error('insufficient_balance');
   return result.snapshot.val();
 }
 
