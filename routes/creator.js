@@ -2,13 +2,15 @@ const express=require('express');
 const router=express.Router();
 const admin=require('firebase-admin');
 const PLATFORM_UID='noOqePmdRKMf23QyJu14IUn8weq2';
-const MIN_FOLLOWERS=5000,MIN_VIEWS=1000000,MIN_ENGAGEMENT=50,BASE=5000,MAX_PAYOUT=50000,DAILY_CAP=200000,COOLDOWN=30*24*3600*1000;
+const MIN_FOLLOWERS=5000,MIN_VIEWS=1000000,MIN_ENGAGEMENT=Number(process.env.MIN_ENGAGEMENT)||5,BASE=5000,MAX_PAYOUT=50000,DAILY_CAP=200000,COOLDOWN=30*24*3600*1000;
 const AUTHOR_KEYS=['author_uid','authorUid','authorId','userId','user_id','uid','poster'];
 const db=()=>admin.database();
 const num=v=>{const n=typeof v==='number'?v:Number(v);return Number.isFinite(n)?n:0;};
 const fail=(res,status,error)=>res.status(status).json({ok:false,error});
 const dayKey=()=>new Date().toISOString().slice(0,10);
 const cnt=(p,map,n)=>{if(p[n]!=null&&Number.isFinite(Number(p[n])))return Math.max(0,Number(p[n]));const m=p[map];if(m==null)return 0;if(typeof m==='object')return Object.keys(m).length;return Math.max(0,num(m));};
+
+const both=(p,map,n)=>Math.max(p[map]&&typeof p[map]==='object'?Object.keys(p[map]).length:num(p[map]),num(p[n]));
 
 async function requireAuth(req,res,next){
   try{
@@ -60,16 +62,19 @@ async function earnedAmount(uid){
   let followers=0;
   f.forEach(c=>{const x=c.val();if(c.key!==uid&&x&&x[uid])followers++;return false;});
   let views=0,inter=0;
-  p.forEach(c=>{
-    const x=c.val()||{};
-    if(!AUTHOR_KEYS.some(k=>x[k]&&String(x[k])===uid))return false;
-    views+=cnt(x,'views','viewCount');
-    inter+=cnt(x,'likes','likesCount')+cnt(x,'comments','commentsCount');
-    return false;
-  });
-  const rate=views>0?inter/views*100:0;
+  const mine=[];
+  p.forEach(c=>{const x=c.val()||{};if(AUTHOR_KEYS.some(k=>x[k]&&String(x[k])===uid))mine.push([c.key,x]);return false;});
+  for(const [id,x] of mine){
+    const v=cnt(x,'views','viewCount');
+    const com=(await db().ref('/comments/'+id).once('value')).val()||{};
+    const written=Object.values(com).reduce((n,m)=>n+1+Object.keys(m.replies||{}).length,0);
+    const likes=both(x,'likes','likesCount');
+    views+=v;
+    inter+=likes+Math.max(written,both(x,'comments','commentsCount'))+Math.min(num(x.shares),v);
+  }
+  const rate=views>0?Math.min(100,inter/views*100):0;
   if(followers<MIN_FOLLOWERS||views<MIN_VIEWS||rate<MIN_ENGAGEMENT)return 0;
-  const amt=BASE*Math.min(views/1000000,10)*Math.min(followers/5000,5)*Math.min(rate/50,2);
+  const amt=BASE*Math.min(views/1000000,10)*Math.min(followers/5000,5)*Math.min(rate/MIN_ENGAGEMENT,2);
   return Math.max(0,Math.min(MAX_PAYOUT,Math.round(amt)));
 }
 
