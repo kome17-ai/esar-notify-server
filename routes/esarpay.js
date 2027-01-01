@@ -88,7 +88,7 @@ router.post('/deposit/initiate', requireAuth, async (req, res) => {
     transactionId: ref.key,
     // Placeholder — replace with the real Flutterwave checkout URL once wired
     checkoutUrl: null,
-    note: 'Deposit recorded as pending. Wire Flutterwave to actually move money.'
+    note: 'Deposit recorded as pending.'
   });
 });
 
@@ -105,6 +105,8 @@ return res.status(503).json({error:'Provider transaction verification is not imp
 });
 // POST /esarpay/withdraw/initiate  { amount, methodId }
 router.post('/withdraw/initiate', requireAuth, async (req, res) => {
+  /* set APP_PIN_ONLY=1 in Render once everyone has the app that asks for the PIN */
+  if (process.env.APP_PIN_ONLY === '1') return res.status(403).json({ error: 'update_required' });
   const methodId = String(req.body.methodId || '').slice(0, 128);
   const amount = amountOf(req.body.amount);
   if (!amount) return res.status(400).json({ error: 'invalid amount' });
@@ -134,6 +136,8 @@ router.post('/withdraw/initiate', requireAuth, async (req, res) => {
 // Atomic transfer — both balances update together via Firebase transactions,
 // so money can never be "lost" or duplicated between two users.
 router.post('/send', requireAuth, async (req, res) => {
+  /* set APP_PIN_ONLY=1 in Render once everyone has the app that asks for the PIN */
+  if (process.env.APP_PIN_ONLY === '1') return res.status(403).json({ error: 'update_required' });
   const { toUid } = req.body;
   const note = String(req.body.note || '').slice(0, 200);
   const amount = amountOf(req.body.amount);

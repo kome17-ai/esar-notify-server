@@ -183,7 +183,7 @@ router.post('/topup',requireAuth,limit('topup',5),async(req,res)=>{
     const u=(await db().ref('/users/'+req.uid).once('value')).val()||{};
     const data=await flw('/payments',{tx_ref:txRef,amount:pay,currency,redirect_url:req.body.from==='app'?SELF+'/store/return':SITE,
       customer:{email:req.email||u.email,name:u.fullname||'Esar user',phonenumber:u.phone||''},
-      customizations:{title:'EsarPay top up'}});
+      customizations:{title:'EsarPay top up',logo:new URL('assets/logo.png',SITE).href}});
     res.json({ok:true,link:data.link,pay,currency});
   }catch(e){console.error('Topup error:',req.uid,e.message);fail(res,502,'topup_failed');}
 });
