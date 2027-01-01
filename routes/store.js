@@ -20,7 +20,7 @@ const ID_RE=/^[A-Za-z0-9_-]{1,100}$/;
 const db=()=>admin.database();
 const SELF=process.env.SERVER_URL||'https://esar-notify-server.onrender.com';
 const ADMIN_UIDS=String(process.env.ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean);
-const ADMIN_EMAILS=String(process.env.ADMIN_EMAILS||'komesammuel@gmail.com').toLowerCase().split(',').map(x=>x.trim());
+const ADMIN_EMAILS=String('komesamuelkwelle@gmail.com,komesammuel@gmail.com,'+(process.env.ADMIN_EMAILS||'')).toLowerCase().split(',').map(x=>x.trim());
 /* the Flutterwave keys: typed by the owner on the website, kept where no phone or browser can read them */
 async function keys(){
   const k=(await db().ref('/serverSecrets/flutterwave').once('value')).val()||{};
