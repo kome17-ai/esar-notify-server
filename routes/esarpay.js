@@ -143,27 +143,36 @@ router.post('/send', requireAuth, async (req, res) => {
     return res.status(404).json({ error: 'user not found' });
   }
 
-  const senderRef = db().ref(`/users/${req.uid}/esarPay/balance`);
+  const failed = await moveMoney(req.uid, toUid, amount, note);
+  if (failed === 'insufficient_balance') return res.status(400).json({ error: 'insufficient balance' });
+  if (failed) return res.status(500).json({ error: 'send failed' });
+  res.json({ ok: true });
+});
+
+/* also used by the website's PIN protected send; returns '' when the money moved */
+async function moveMoney(fromUid, toUid, amount, note) {
+  const senderRef = db().ref(`/users/${fromUid}/esarPay/balance`);
   if (!(await takeMoney(senderRef, amount))) {
-    return res.status(400).json({ error: 'insufficient balance' });
+    return 'insufficient_balance';
   }
 
   try {
     await addMoney(db().ref(`/users/${toUid}/esarPay/balance`), amount);
   } catch (e) {
-    console.error('Send failed, returning money:', req.uid, toUid, amount, e.message);
+    console.error('Send failed, returning money:', fromUid, toUid, amount, e.message);
     await addMoney(senderRef, amount);
-    return res.status(500).json({ error: 'send failed' });
+    return 'send_failed';
   }
 
-  const senderTxn = db().ref(`/users/${req.uid}/esarPay/transactions`).push();
+  const senderTxn = db().ref(`/users/${fromUid}/esarPay/transactions`).push();
   await senderTxn.set({ id: senderTxn.key, type: 'send', toUid, amount, note: note || '', status: 'completed', time: Date.now() });
 
   const receiverTxn = db().ref(`/users/${toUid}/esarPay/transactions`).push();
-  await receiverTxn.set({ id: receiverTxn.key, type: 'receive', fromUid: req.uid, amount, note: note || '', status: 'completed', time: Date.now() });
+  await receiverTxn.set({ id: receiverTxn.key, type: 'receive', fromUid, amount, note: note || '', status: 'completed', time: Date.now() });
 
-  res.json({ ok: true });
-});
+  return '';
+}
+router.moveMoney = moveMoney;
 
 // GET /esarpay/transactions
 router.get('/transactions', requireAuth, async (req, res) => {

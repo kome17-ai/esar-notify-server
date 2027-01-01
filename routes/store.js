@@ -2,6 +2,7 @@
 const express=require('express');
 const router=express.Router();
 const admin=require('firebase-admin');
+const crypto=require('crypto');
 const {getRates}=require('./currency');
 const PLATFORM_UID='noOqePmdRKMf23QyJu14IUn8weq2';
 const HOST_SHARE=Math.min(0.9,Math.max(0,process.env.GIFT_HOST_SHARE===undefined?0.5:Number(process.env.GIFT_HOST_SHARE)||0));
@@ -31,7 +32,7 @@ async function requireAuth(req,res,next){
     const h=req.headers.authorization||'';
     if(!h.startsWith('Bearer '))return fail(res,401,'authentication_required');
     const d=await admin.auth().verifyIdToken(h.substring(7),true);
-    req.uid=d.uid;req.email=d.email||'';
+    req.uid=d.uid;req.email=d.email||'';req.signedInAt=num(d.auth_time)*1000;
     req.owner=ADMIN_UIDS.includes(d.uid)||(d.email_verified===true&&ADMIN_EMAILS.includes(String(d.email||'').toLowerCase()));next();
   }catch(e){return fail(res,401,'invalid_token');}
 }
@@ -226,6 +227,87 @@ router.get('/return',async(req,res)=>{
   res.type('html').send('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font:18px system-ui;text-align:center;padding:60px 24px;background:#080b14;color:#fff"><h2>EsarPay</h2><p>'+text+'</p><p>You can go back to the Esar app.</p>');
 });
 
+/* ---------- the EsarPay PIN: kept and checked here only ---------- */
+const MARK='server';
+const secretRef=uid=>db().ref('/pinSecrets/'+uid);
+const publicPin=uid=>db().ref('/users/'+uid+'/esarPay/pinHash');
+const scramble=(pin,salt)=>crypto.scryptSync(pin,salt,32).toString('hex');
+async function savePin(uid,pin){
+  const salt=crypto.randomBytes(16).toString('hex');
+  await secretRef(uid).set({salt,hash:scramble(pin,salt),fails:0,lockedUntil:0});
+  await publicPin(uid).set(MARK); // the app only looks whether a PIN exists
+}
+/* the app saved a readable 4 digit hash; take it out of sight, keeping the same PIN */
+const javaHash=t=>String([...t].reduce((n,c)=>(Math.imul(n,31)+c.charCodeAt(0))|0,0));
+async function adopt(uid){
+  const seen=(await publicPin(uid).once('value')).val();
+  if(!seen||seen===MARK)return;
+  if((await secretRef(uid).once('value')).exists())return publicPin(uid).set(MARK);
+  for(let i=0;i<10000;i++){const pin=String(i).padStart(4,'0');if(javaHash(pin)===String(seen))return savePin(uid,pin);}
+  await publicPin(uid).remove();
+}
+async function adoptAll(){
+  try{
+    const users=(await db().ref('/users').once('value')).val()||{};
+    for(const [uid,u] of Object.entries(users))if(u&&u.esarPay&&u.esarPay.pinHash&&u.esarPay.pinHash!==MARK)await adopt(uid);
+  }catch(e){console.error('PIN move error:',e.message);}
+}
+setInterval(adoptAll,600000).unref();
+setTimeout(adoptAll,15000).unref();
+
+/* five wrong tries lock the PIN for 15 minutes, every further five for a day */
+async function checkPin(uid,pin){
+  await adopt(uid);
+  if(!(await secretRef(uid).once('value')).exists())return'pin_not_set';
+  if(!/^\d{4}$/.test(pin))return'wrong_pin'; // nothing typed: not a guess
+  let locked=false;
+  const t=await secretRef(uid).transaction(v=>{
+    locked=false;
+    if(!v)return v;
+    if(num(v.lockedUntil)>Date.now()){locked=true;return;}
+    v.fails=num(v.fails)+1; // counted before checking, so parallel guesses cannot slip through
+    if(v.fails%5===0)v.lockedUntil=Date.now()+(v.fails>5?86400000:900000);
+    return v;
+  });
+  if(locked)return'pin_locked';
+  const v=t.snapshot.val();
+  if(!t.committed||!v)return'pin_not_set';
+  const ok=/^\d{4}$/.test(pin)&&crypto.timingSafeEqual(Buffer.from(scramble(pin,v.salt),'hex'),Buffer.from(v.hash,'hex'));
+  if(!ok)return'wrong_pin';
+  await secretRef(uid).update({fails:0,lockedUntil:0});
+  return'';
+}
+router.get('/pin',requireAuth,async(req,res)=>{
+  try{await adopt(req.uid);res.json({ok:true,set:(await secretRef(req.uid).once('value')).exists()});}
+  catch(e){fail(res,500,'fetch_failed');}
+});
+router.post('/pin',requireAuth,limit('pin',8),async(req,res)=>{
+  const pin=String(req.body.pin||''),old=String(req.body.oldPin||'');
+  if(!/^\d{4}$/.test(pin))return fail(res,400,'invalid_request');
+  try{
+    await adopt(req.uid);
+    const fresh=Date.now()-req.signedInAt<300000; // forgotten PIN: sign in again
+    if((await secretRef(req.uid).once('value')).exists()&&!fresh){
+      const bad=await checkPin(req.uid,old);
+      if(bad)return fail(res,403,bad);
+    }
+    await savePin(req.uid,pin);
+    res.json({ok:true});
+  }catch(e){console.error('PIN save error:',req.uid,e.message);fail(res,500,'save_failed');}
+});
+router.post('/send',requireAuth,limit('send',10),async(req,res)=>{
+  const toUid=String(req.body.toUid||''),amount=Math.round(num(req.body.amount)*100)/100,note=String(req.body.note||'').slice(0,200);
+  if(!ID_RE.test(toUid)||toUid===req.uid||!(amount>0)||amount>100000000)return fail(res,400,'invalid_request');
+  try{
+    if(!(await db().ref('/users/'+toUid).once('value')).exists())return fail(res,404,'user not found');
+    const bad=await checkPin(req.uid,String(req.body.pin||''));
+    if(bad)return fail(res,403,bad);
+    const failed=await require('./esarpay').moveMoney(req.uid,toUid,amount,note);
+    if(failed)return fail(res,failed==='insufficient_balance'?402:500,failed);
+    res.json({ok:true});
+  }catch(e){console.error('Send error:',req.uid,e.message);fail(res,500,'send_failed');}
+});
+
 /* ---------- withdrawals: only records written by this server are ever paid ---------- */
 router.post('/withdraw',requireAuth,limit('withdraw',3),async(req,res)=>{
   const amount=Math.floor(num(req.body.amount)),clip=(v,n)=>String(v||'').trim().slice(0,n);
@@ -233,6 +315,8 @@ router.post('/withdraw',requireAuth,limit('withdraw',3),async(req,res)=>{
   if(amount<500||amount>1000000||!account.provider||!/^[+0-9A-Za-z -]{6,34}$/.test(account.number)||!account.name)return fail(res,400,'invalid_request');
   const id=db().ref('/withdrawals').push().key;
   try{
+    const bad=await checkPin(req.uid,String(req.body.pin||''));
+    if(bad)return fail(res,403,bad);
     await walletChange(req.uid,'wdr_'+id,-amount,'withdrawal','Withdrawal to '+account.provider);
     await db().ref('/users/'+req.uid+'/esarPay/transactions/wdr_'+id+'/status').set('pending');
     await db().ref('/withdrawals/'+id).set({uid:req.uid,amount,account,status:'pending',txn:'wdr_'+id,time:Date.now()});
