@@ -1,4 +1,4 @@
-/* EsarPay store: top ups (Flutterwave), verified badge and gifts. All money is counted in XAF. */
+/* EsarPay store: top ups (Fluide Pay), verified badge and gifts. All money is counted in XAF. */
 const express=require('express');
 const router=express.Router();
 const admin=require('firebase-admin');
@@ -74,7 +74,7 @@ const payError=(res,e,other)=>e.message==='insufficient_balance'?fail(res,402,'i
 router.get('/config',requireAuth,async(req,res)=>{
   try{
     const u=(await db().ref('/users/'+req.uid).once('value')).val()||{};
-    res.json({ok:true,gifts:GIFTS,plans:PLANS,hostShare:HOST_SHARE,topup:!!(await keys()).secret,owner:req.owner,
+    res.json({ok:true,gifts:GIFTS,plans:PLANS,hostShare:HOST_SHARE,topup:(await payState(req.owner)).open,owner:req.owner,
       balance:num(u.esarPay&&u.esarPay.balance),verified:u.verified===true||u.isVerified===true,verifiedUntil:num(u.verifiedUntil)});
   }catch(e){fail(res,500,'fetch_failed');}
 });
@@ -266,7 +266,101 @@ router.post('/battle',requireAuth,limit('battle',10),async(req,res)=>{
   }catch(e){console.error('Battle error:',e.message);fail(res,500,'battle_failed');}
 });
 
-/* ---------- top up with Flutterwave: card or mobile money ---------- */
+/* ---------- Fluide Pay: the hosted payment page for Mobile Money and card ---------- */
+const FLUIDE_URL={live:'https://api.fluideglobal.com',test:'https://test.api.fluidehr.com'};
+const FLUIDE_CUR=['XAF','XOF','USD','EUR'];
+const PAID=['PAID','COMPLETED','SUCCEEDED','SUCCESSFUL','SUCCESS'];
+const DEAD=['FAILED','CANCELLED','CANCELED','EXPIRED'];
+async function fluideKeys(){
+  const k=(await db().ref('/serverSecrets/fluide').once('value')).val()||{};
+  return{apiKey:k.apiKey||'',apiSecret:k.apiSecret||'',mode:k.mode==='live'?'live':'test'};
+}
+/* test money must never become real balance for the public: in test mode only the owner may pay */
+async function payState(owner){
+  const f=await fluideKeys();
+  if(f.apiKey&&f.apiSecret)return{provider:'fluide',open:f.mode==='live'||owner,f};
+  const w=await keys();
+  if(w.secret)return{provider:'flutterwave',open:!w.secret.includes('_TEST')||owner};
+  return{provider:'',open:false};
+}
+/* the owner sees what the provider last answered; secrets and tokens are blanked first */
+const blank=o=>JSON.parse(JSON.stringify(o===undefined?null:o,(k,v)=>/token|secret|apikey/i.test(k)&&typeof v==='string'?'(hidden)':v));
+const remember=(step,status,body)=>db().ref('/serverSecrets/fluideLast').set({step,status,time:Date.now(),body:JSON.stringify(blank(body)).slice(0,3000)}).catch(()=>{});
+let token={value:'',until:0,key:''};
+async function fluide(f,path,body){
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),25000);
+  const base=FLUIDE_URL[f.mode],who={'X-Fluide-Api-Key':f.apiKey,'X-Fluide-Client-Id':'fluide-developer'};
+  const key=f.mode+f.apiKey+f.apiSecret;
+  try{
+    if(token.key!==key||Date.now()>token.until){
+      const r=await fetch(base+'/api/v1/authorize/token',{method:'POST',signal:ctl.signal,headers:{...who,'X-Fluide-Api-Secret':f.apiSecret}});
+      const j=await r.json().catch(()=>({})),d=j.data||j;
+      if(!r.ok||!d.accessToken){await remember('login',r.status,j);throw new Error('provider_login_'+r.status);}
+      token={value:d.accessToken,key,until:num(d.exp)?num(d.exp)*1000-60000:Date.now()+300000};
+    }
+    const r=await fetch(base+path,{method:body?'POST':'GET',signal:ctl.signal,
+      headers:{...who,Authorization:'Bearer '+token.value,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+    const j=await r.json().catch(()=>({}));
+    await remember(body?'create payment':'check payment',r.status,j);
+    if(r.status===401)token.until=0;
+    if(!r.ok||j.success===false)throw new Error('provider_'+(j.code||r.status));
+    return j.data||j;
+  }finally{clearTimeout(timer);}
+}
+const linkIn=d=>[d.url,d.checkoutUrl,d.hostedUrl,d.paymentUrl,d.publicUrl,d.session&&d.session.url,d.session&&d.session.checkoutUrl].find(x=>typeof x==='string'&&x.startsWith('https://'))||'';
+const idIn=d=>String(d.id||d.sessionId||(d.session&&d.session.id)||'');
+
+async function startFluide(f,req,txRef,xaf,pay,currency){
+  const minor=['XAF','XOF'].includes(currency)?pay:Math.round(pay*100);
+  const u=(await db().ref('/users/'+req.uid).once('value')).val()||{};
+  const back=req.body.from==='app'?SELF+'/store/return?topup='+txRef:new URL('?topup='+txRef,SITE).href;
+  const email=req.email||u.email;
+  const d=await fluide(f,'/api/v1/payments/checkout-sessions',{amountMinor:minor,currency,
+    lineItems:[{description:'EsarPay top up',quantity:1,unitAmountMinor:minor}],successUrl:back,cancelUrl:back,
+    ...(email?{customerEmail:email}:{}),customerName:String(u.fullname||'Esar user').slice(0,60),metadata:{topup:txRef},
+    branding:{displayName:'EsarPay',logoUrl:new URL('assets/logo.png',SITE).href,primaryColor:'#1fa463'},
+    allowedMethods:['mobile_money','card'],mode:'payment',idempotencyKey:txRef,expiresInSeconds:3600});
+  const link=linkIn(d),sessionId=idIn(d);
+  if(!link||!ID_RE.test(sessionId))throw new Error('provider_answer_not_understood');
+  await db().ref('/topups/'+txRef).update({sessionId,minor,mode:f.mode});
+  return link;
+}
+/* money is added only when Fluide itself says this session is paid, for the same amount */
+async function creditFluide(txRef){
+  const ref=db().ref('/topups/'+txRef),t=(await ref.once('value')).val();
+  if(!t||t.provider!=='fluide'||!t.sessionId)return{ok:false};
+  if(t.status==='paid')return{ok:true,uid:t.uid,xaf:t.xaf,repeated:true};
+  const f=await fluideKeys();
+  if(f.mode!==t.mode)return{ok:false};
+  const d=await fluide(f,'/api/v1/payments/checkout-sessions/'+encodeURIComponent(t.sessionId));
+  const s=d.session||d,status=String(s.status||'').toUpperCase();
+  if(DEAD.includes(status)){await ref.child('status').transaction(v=>v==='paid'?v:'failed');return{ok:false};}
+  if(!PAID.includes(status))return{ok:false};
+  if((s.amountMinor!==undefined&&num(s.amountMinor)!==t.minor)||(s.currency&&String(s.currency).toUpperCase()!==t.currency)){
+    console.error('CRITICAL payment does not match its record:',txRef);return{ok:false};
+  }
+  const c=await ref.child('status').transaction(v=>v==='paid'?undefined:'paid');
+  if(!c.committed)return{ok:true,uid:t.uid,xaf:t.xaf,repeated:true};
+  try{await walletChange(t.uid,'topup_'+txRef,t.xaf,'deposit','Top up '+t.pay+' '+t.currency);}
+  catch(e){await ref.child('status').set('pending');throw e;}
+  await ref.update({paidAt:Date.now()});
+  return{ok:true,uid:t.uid,xaf:t.xaf};
+}
+/* people close the page after approving on their phone, so pending payments are looked at again */
+async function recheck(){
+  try{
+    const all=(await db().ref('/topups').orderByChild('status').startAt('pending').endAt('pending').once('value')).val()||{};
+    const now=Date.now();
+    const due=Object.entries(all).filter(([,t])=>t.sessionId&&now-t.createdAt<86400000&&num(t.checks)<9&&now>=num(t.nextCheck)).slice(0,10);
+    for(const [ref,t] of due){
+      await db().ref('/topups/'+ref).update({checks:num(t.checks)+1,nextCheck:now+60000*Math.pow(2,num(t.checks)+1)});
+      await creditFluide(ref).catch(e=>console.error('Recheck error:',ref,e.message));
+    }
+  }catch(e){console.error('Recheck error:',e.message);}
+}
+setInterval(recheck,60000).unref();
+
+/* ---------- adding money ---------- */
 async function flw(path,body){
   const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),20000);
   try{
@@ -278,17 +372,23 @@ async function flw(path,body){
   }finally{clearTimeout(t);}
 }
 router.post('/topup',requireAuth,limit('topup',5),async(req,res)=>{
-  if(!(await keys()).secret)return fail(res,503,'topup_not_ready');
+  const state=await payState(req.owner);
+  if(!state.open)return fail(res,503,'topup_not_ready');
   const xaf=Math.floor(num(req.body.amount));
   if(xaf<500||xaf>1000000)return fail(res,400,'invalid_amount');
   try{
     const rates=await getRates();
     const asked=String(req.body.currency||'').toUpperCase();
-    const currency=PAY_IN.includes(asked)&&rates[asked]?asked:'USD';
-    let pay=xaf/rates.XAF*rates[currency];
+    const list=state.provider==='fluide'?FLUIDE_CUR:PAY_IN;
+    const currency=list.includes(asked)&&rates[asked]?asked:state.provider==='fluide'?'XAF':'USD';
+    let pay=currency==='XAF'?xaf:xaf/rates.XAF*rates[currency];
     pay=WHOLE.includes(currency)?Math.ceil(pay):Math.ceil(pay*100)/100;
-    const ref=db().ref('/topups').push(),txRef='esar'+ref.key.replace(/[^A-Za-z0-9]/g,'');
-    await db().ref('/topups/'+txRef).set({uid:req.uid,xaf,pay,currency,status:'pending',createdAt:Date.now()});
+    const key=db().ref('/topups').push().key,txRef='esar'+key.replace(/[^A-Za-z0-9]/g,'');
+    await db().ref('/topups/'+txRef).set({uid:req.uid,xaf,pay,currency,provider:state.provider,status:'pending',createdAt:Date.now()});
+    if(state.provider==='fluide'){
+      const link=await startFluide(state.f,req,txRef,xaf,pay,currency);
+      return res.json({ok:true,link,pay,currency});
+    }
     const u=(await db().ref('/users/'+req.uid).once('value')).val()||{};
     const data=await flw('/payments',{tx_ref:txRef,amount:pay,currency,redirect_url:req.body.from==='app'?SELF+'/store/return':SITE,
       customer:{email:req.email||u.email,name:u.fullname||'Esar user',phonenumber:u.phone||''},
@@ -312,6 +412,17 @@ async function credit(txId){
   return{ok:true,uid:t.uid,xaf:t.xaf};
 }
 router.post('/topup/confirm',requireAuth,limit('confirm',10),async(req,res)=>{
+  const txRef=String(req.body.txRef||'');
+  if(txRef){
+    if(!ID_RE.test(txRef))return fail(res,400,'invalid_request');
+    try{
+      const t=(await db().ref('/topups/'+txRef).once('value')).val();
+      if(!t||t.uid!==req.uid)return fail(res,404,'not_found');
+      const r=await creditFluide(txRef);
+      if(!r.ok)return fail(res,400,'payment_not_confirmed');
+      return res.json({ok:true,amount:r.xaf});
+    }catch(e){console.error('Confirm error:',e.message);return fail(res,502,'confirm_failed');}
+  }
   const txId=String(req.body.transactionId||'');
   if(!/^\d{1,20}$/.test(txId)||!(await keys()).secret)return fail(res,400,'invalid_request');
   try{
@@ -321,7 +432,8 @@ router.post('/topup/confirm',requireAuth,limit('confirm',10),async(req,res)=>{
   }catch(e){console.error('Confirm error:',e.message);fail(res,502,'confirm_failed');}
 });
 router.post('/flutterwave',async(req,res)=>{
-  const secret=(await keys()).hash;
+  const k=await keys(),secret=k.hash;
+  if(k.secret.includes('_TEST'))return res.sendStatus(200);
   if(!secret||req.headers['verif-hash']!==secret)return res.sendStatus(401);
   const id=req.body&&req.body.data&&req.body.data.id;
   try{if(/^\d{1,20}$/.test(String(id)))await credit(String(id));res.sendStatus(200);}
@@ -330,8 +442,9 @@ router.post('/flutterwave',async(req,res)=>{
 /* where the app's payers land after paying */
 router.get('/return',async(req,res)=>{
   const id=String(req.query.transaction_id||'');
-  let text='Payment was not completed.';
-  try{if(/^\d{1,20}$/.test(id)&&(await credit(id)).ok)text='Payment received. Your EsarPay is updated.';}
+  let text='We have not received this payment yet. If you approved it, your balance updates in a few minutes.';
+  const ref=String(req.query.topup||'');
+  try{if(ref?ID_RE.test(ref)&&(await creditFluide(ref)).ok:/^\d{1,20}$/.test(id)&&(await credit(id)).ok)text='Payment received. Your EsarPay is updated.';}
   catch(e){console.error('Return error:',e.message);text='We are still checking your payment.';}
   res.type('html').send('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font:18px system-ui;text-align:center;padding:60px 24px;background:#080b14;color:#fff"><h2>EsarPay</h2><p>'+text+'</p><p>You can go back to the Esar app.</p>');
 });
@@ -443,17 +556,19 @@ router.get('/admin',requireAuth,ownerOnly,async(req,res)=>{
     const wallet=(await db().ref('/users/'+PLATFORM_UID+'/esarPay/balance').once('value')).val();
     const earned=(await db().ref('/creatorGifts').once('value')).val()||{};
     const owed=Object.values(earned).reduce((t,e)=>t+valueOf(e.held),0);
-    res.json({ok:true,owed,hasKey:!!k.secret,hasHash:!!k.hash,test:k.secret.includes('_TEST'),webhook:SELF+'/store/flutterwave',platformBalance:num(wallet),pending});
+    const f=await fluideKeys(),last=(await db().ref('/serverSecrets/fluideLast').once('value')).val();
+    res.json({ok:true,owed,hasKey:!!f.apiKey,hasSecret:!!f.apiSecret,mode:f.mode,last,platformBalance:num(wallet),pending});
   }catch(e){fail(res,500,'fetch_failed');}
 });
 router.post('/admin/keys',requireAuth,ownerOnly,limit('keys',5),async(req,res)=>{
-  const secret=String(req.body.secretKey||'').trim(),hash=String(req.body.secretHash||'').trim(),change={};
-  if(secret&&!/^FLWSECK[A-Za-z0-9_-]{10,120}$/.test(secret))return fail(res,400,'bad_key');
-  if(hash&&(hash.length<12||hash.length>100))return fail(res,400,'bad_hash');
-  if(secret)change.secret=secret;
-  if(hash)change.hash=hash;
-  if(!secret&&!hash)return fail(res,400,'invalid_request');
-  try{await db().ref('/serverSecrets/flutterwave').update(change);res.json({ok:true});}
+  const apiKey=String(req.body.apiKey||'').trim(),apiSecret=String(req.body.apiSecret||'').trim(),mode=String(req.body.mode||''),change={};
+  if(apiKey&&!/^fl_[A-Za-z0-9_-]{8,200}$/.test(apiKey))return fail(res,400,'bad_key');
+  if(apiSecret&&!/^\S{8,300}$/.test(apiSecret))return fail(res,400,'bad_secret');
+  if(apiKey)change.apiKey=apiKey;
+  if(apiSecret)change.apiSecret=apiSecret;
+  if(mode==='live'||mode==='test')change.mode=mode;
+  if(!Object.keys(change).length)return fail(res,400,'invalid_request');
+  try{await db().ref('/serverSecrets/fluide').update(change);token.until=0;res.json({ok:true});}
   catch(e){fail(res,500,'save_failed');}
 });
 router.post('/admin/withdrawal',requireAuth,ownerOnly,async(req,res)=>{
