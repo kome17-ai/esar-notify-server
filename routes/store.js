@@ -5,11 +5,13 @@ const admin=require('firebase-admin');
 const crypto=require('crypto');
 const {getRates}=require('./currency');
 const PLATFORM_UID='noOqePmdRKMf23QyJu14IUn8weq2';
-const HOST_SHARE=Math.min(0.9,Math.max(0,process.env.GIFT_HOST_SHARE===undefined?0.5:Number(process.env.GIFT_HOST_SHARE)||0));
+const HOST_SHARE=Math.min(0.9,Math.max(0,process.env.GIFT_CREATOR_SHARE===undefined?0.7:Number(process.env.GIFT_CREATOR_SHARE)||0));
 const SITE=process.env.SITE_URL||'https://esar.onrender.com/';
-const GIFTS={star:{name:'Star',price:50},heart:{name:'Big Heart',price:100},flame:{name:'Fire',price:250},
-  super:{name:'Super Esar',price:500},crown:{name:'Crown',price:1000},lion:{name:'Lion',price:5000},
-  rocket:{name:'Rocket',price:10000},universe:{name:'Universe',price:25000}};
+/* prices in FCFA; battle points follow the price, one Star being one point */
+const GIFTS={};
+for(const [id,name,price] of [['star','Star',50],['heart','Big Heart',100],['flame','Fire',250],['super','Super Esar',500],['crown','Crown',1000],
+  ['lion','Lion',5000],['rocket','Rocket',10000],['unicorn','Unicorn',20000],['king','King of Esar',50000],['livegod','Live God',100000],['universe','Esar Universe',200000]])
+  GIFTS[id]={name,price,points:price/50};
 const PLANS={month:{price:2000,days:30},year:{price:20000,days:365}};
 const PAY_IN=['XAF','XOF','NGN','GHS','KES','UGX','TZS','RWF','ZAR','ZMW','EGP','USD','EUR','GBP'];
 const WHOLE=['XAF','XOF','UGX','RWF','TZS'];
@@ -113,20 +115,74 @@ async function expire(){
 setInterval(expire,3600000).unref();
 setTimeout(expire,60000).unref();
 
-/* ---------- gifts: to a live, or to the author of a post ---------- */
-router.post('/gift',requireAuth,limit('gift',40),async(req,res)=>{
-  const uid=req.uid,gift=GIFTS[req.body.giftId];
+/* ---------- gifts: bought from Esar, sent to creators, sold back to Esar ---------- */
+/* bags and received gifts are kept where only this server can read or write them */
+const bagRef=uid=>db().ref('/giftBags/'+uid);
+const earnRef=uid=>db().ref('/creatorGifts/'+uid);
+const shareOf=price=>Math.floor(price*HOST_SHARE);
+const valueOf=held=>Object.entries(held||{}).reduce((a,[id,n])=>a+(GIFTS[id]?shareOf(GIFTS[id].price)*num(n):0),0);
+const balanceOf=async uid=>num((await db().ref('/users/'+uid+'/esarPay/balance').once('value')).val());
+const reqOk=id=>/^[A-Za-z0-9]{8,40}$/.test(id);
+
+async function charge(uid,key,id,qty){
+  const cost=GIFTS[id].price*qty,label=qty+' x '+GIFTS[id].name;
+  await walletChange(uid,key+'_pay',-cost,'gift_purchase','Gifts bought: '+label);
+  try{await walletChange(PLATFORM_UID,key+'_in',cost,'gift_income','Gifts sold: '+label+' to '+uid);}
+  catch(e){console.error('CRITICAL gift money not booked to Esar:',key);}
+}
+async function takeFromBag(uid,id){
+  let had=false;
+  const t=await bagRef(uid).child(id).transaction(n=>{had=num(n)>0;return had?num(n)-1:n;});
+  return t.committed&&had;
+}
+const addTo=(ref,n)=>ref.transaction(v=>num(v)+n);
+
+router.get('/gifts',requireAuth,async(req,res)=>{
+  try{
+    const bag=(await bagRef(req.uid).once('value')).val()||{},e=(await earnRef(req.uid).once('value')).val()||{};
+    res.json({ok:true,gifts:GIFTS,share:HOST_SHARE,balance:await balanceOf(req.uid),bag,held:e.held||{},total:e.total||{},value:valueOf(e.held),sold:num(e.sold)});
+  }catch(e){fail(res,500,'fetch_failed');}
+});
+router.post('/gifts/buy',requireAuth,limit('buy',20),async(req,res)=>{
+  const id=String(req.body.giftId||''),qty=Math.floor(num(req.body.qty)),requestId=String(req.body.requestId||'');
+  if(!Object.hasOwn(GIFTS,id)||qty<1||qty>99||!reqOk(requestId)||req.uid===PLATFORM_UID)return fail(res,400,'invalid_request');
+  const key='buy_'+req.uid+'_'+requestId,done=db().ref('/giftRequests/'+key);
+  let paid=false;
+  try{
+    const first=await done.transaction(v=>v?undefined:Date.now());
+    if(!first.committed)return res.json({ok:true,repeated:true});
+    await charge(req.uid,key,id,qty);
+    paid=true;
+    await addTo(bagRef(req.uid).child(id),qty);
+    res.json({ok:true,balance:await balanceOf(req.uid)});
+  }catch(e){
+    console.error('Gift buy error:',req.uid,key,paid?'PAID':'',e.message);
+    if(paid)console.error('CRITICAL check this gift purchase:',key);
+    else await done.remove().catch(()=>{});
+    payError(res,e,'gift_failed');
+  }
+});
+
+/* send one gift: from the bag first, otherwise bought on the spot */
+router.post('/gift',requireAuth,limit('gift',90),async(req,res)=>{
+  const uid=req.uid,id=String(req.body.giftId||''),gift=Object.hasOwn(GIFTS,id)?GIFTS[id]:null;
   const liveId=String(req.body.liveId||''),postId=String(req.body.postId||''),requestId=String(req.body.requestId||'');
   const target=liveId||postId;
-  if(!gift||!ID_RE.test(target)||!/^[A-Za-z0-9]{8,40}$/.test(requestId)||uid===PLATFORM_UID)return fail(res,400,'invalid_request');
+  if(!gift||!ID_RE.test(target)||!reqOk(requestId)||uid===PLATFORM_UID)return fail(res,400,'invalid_request');
   const key='gift_'+uid+'_'+requestId,done=db().ref('/giftRequests/'+key);
-  let debited=false;
+  let taken=false,bought=false,credited=false;
   try{
     let to='';
     if(liveId){
       const l=(await db().ref('/esarLives/'+liveId).once('value')).val();
       if(!l||l.status!=='live')return fail(res,400,'not_live');
       to=String(l.hostUid||l.channelId||'');
+      const other=String(req.body.to||'');
+      if(other&&other!==to){
+        const b=(await db().ref('/liveGifts/'+liveId+'/_battle').once('value')).val();
+        if(!ID_RE.test(other)||!b||!b.players||!Object.hasOwn(b.players,other))return fail(res,400,'not_in_battle');
+        to=other;
+      }
     }else{
       const p=(await db().ref('/posts/'+postId).once('value')).val()||{};
       const k=AUTHOR_KEYS.find(x=>p[x]);to=k?String(p[k]):'';
@@ -135,26 +191,79 @@ router.post('/gift',requireAuth,limit('gift',40),async(req,res)=>{
     if(to===uid)return fail(res,400,'own_gift');
     const first=await done.transaction(v=>v?undefined:Date.now());
     if(!first.committed)return res.json({ok:true,repeated:true});
-    const share=Math.floor(gift.price*HOST_SHARE);
-    await walletChange(uid,key+'_pay',-gift.price,'gift_sent','Gift: '+gift.name);
-    debited=true;
-    await walletChange(PLATFORM_UID,key+'_in',gift.price-share,'gift_income','Gift '+gift.name+' from '+uid+' to '+to);
-    if(share)await walletChange(to,key+'_share',share,'gift_received','Gift received: '+gift.name);
+    taken=await takeFromBag(uid,id);
+    if(!taken){await charge(uid,key,id,1);bought=true;}
+    await addTo(earnRef(to).child('held/'+id),1);
+    credited=true;
+    await addTo(earnRef(to).child('total/'+id),1);
     const me=(await db().ref('/users/'+uid).once('value')).val()||{};
     const name=String(me.fullname||me.profileName||me.username||'Esar user').slice(0,60);
     if(liveId){
-      await db().ref('/liveGifts/'+liveId+'/'+requestId).set({gift:req.body.giftId,uid,name,time:Date.now()});
+      await db().ref('/liveGifts/'+liveId+'/'+requestId).set({gift:id,uid,name,to,points:gift.points,time:Date.now()});
       await db().ref('/esarLives/'+liveId+'/totalGifts').transaction(v=>num(v)+1).catch(()=>{});
     }else{
       await db().ref('/notifications/'+to).push({type:'gift',senderId:uid,senderName:name,message:name+' sent you a '+gift.name,postId,time:Date.now()});
     }
-    res.json({ok:true});
+    res.json({ok:true,fromBag:taken,balance:await balanceOf(uid)});
   }catch(e){
-    console.error('Gift error:',uid,key,debited?'PAID':'',e.message);
-    if(debited)console.error('CRITICAL check this gift payment:',key);
+    console.error('Gift error:',uid,key,bought?'PAID':'',e.message);
+    if(credited)return res.json({ok:true}); // the creator has it; only the announcement failed
+    if(taken)await addTo(bagRef(uid).child(id),1).catch(()=>console.error('CRITICAL return gift to bag:',key));
+    else if(bought)await addTo(bagRef(uid).child(id),1).catch(()=>console.error('CRITICAL paid gift not delivered:',key));
     else await done.remove().catch(()=>{});
     payError(res,e,'gift_failed');
   }
+});
+
+/* the creator sells everything received back to Esar */
+router.post('/gifts/sell',requireAuth,limit('sell',5),async(req,res)=>{
+  const uid=req.uid;
+  if(uid===PLATFORM_UID)return fail(res,400,'invalid_request');
+  let held=null,paidOut=false;
+  const key='sell_'+uid+'_'+Date.now()+'_'+crypto.randomBytes(4).toString('hex');
+  const giveBack=async()=>{for(const [id,n] of Object.entries(held))await addTo(earnRef(uid).child('held/'+id),num(n));};
+  try{
+    const t=await earnRef(uid).child('held').transaction(v=>{held=v&&typeof v==='object'?v:null;return v?{}:v;});
+    const value=t.committed?valueOf(held):0;
+    if(!(value>0))return fail(res,400,'nothing_to_sell');
+    await walletChange(PLATFORM_UID,key+'_out',-value,'gift_payout','Gifts bought back from '+uid);
+    paidOut=true;
+    await walletChange(uid,key+'_in',value,'gift_sale','Gifts sold to Esar');
+    await addTo(earnRef(uid).child('sold'),value);
+    res.json({ok:true,amount:value});
+  }catch(e){
+    console.error('Gift sale error:',uid,key,paidOut?'ESAR PAID':'',e.message);
+    if(!paidOut&&held){
+      await giveBack().catch(()=>console.error('CRITICAL restore gifts:',uid,JSON.stringify(held)));
+      return fail(res,503,e.message==='insufficient_balance'?'payout_unavailable':'sale_failed');
+    }
+    if(paidOut)console.error('CRITICAL check this gift sale:',key);
+    fail(res,500,'sale_failed');
+  }
+});
+
+/* a gift battle between the people on screen, started by the host */
+router.post('/battle',requireAuth,limit('battle',10),async(req,res)=>{
+  const liveId=String(req.body.liveId||''),minutes=Math.floor(num(req.body.minutes));
+  if(!ID_RE.test(liveId)||minutes<0||minutes>30)return fail(res,400,'invalid_request');
+  try{
+    const l=(await db().ref('/esarLives/'+liveId).once('value')).val();
+    if(!l||l.status!=='live')return fail(res,400,'not_live');
+    if(String(l.hostUid||l.channelId)!==req.uid)return fail(res,403,'host_only');
+    const ref=db().ref('/liveGifts/'+liveId+'/_battle');
+    if(!minutes){await ref.remove();return res.json({ok:true});}
+    const ids=[...new Set([req.uid,...(Array.isArray(req.body.players)?req.body.players:[]).map(String)])].filter(x=>ID_RE.test(x)).slice(0,8);
+    if(ids.length<2)return fail(res,400,'need_two');
+    const players={};
+    for(const id of ids){
+      const u=(await db().ref('/users/'+id).once('value')).val();
+      if(u)players[id]=String(u.fullname||u.username||'Esar user').slice(0,40);
+    }
+    if(Object.keys(players).length<2)return fail(res,400,'need_two');
+    const start=Date.now();
+    await ref.set({start,end:start+minutes*60000,players});
+    res.json({ok:true});
+  }catch(e){console.error('Battle error:',e.message);fail(res,500,'battle_failed');}
 });
 
 /* ---------- top up with Flutterwave: card or mobile money ---------- */
@@ -332,7 +441,9 @@ router.get('/admin',requireAuth,ownerOnly,async(req,res)=>{
       return{id,amount:w.amount,time:w.time,account:w.account||null,name:u.fullname||'',phone:u.phone||'',email:u.email||''};
     }));
     const wallet=(await db().ref('/users/'+PLATFORM_UID+'/esarPay/balance').once('value')).val();
-    res.json({ok:true,hasKey:!!k.secret,hasHash:!!k.hash,test:k.secret.includes('_TEST'),webhook:SELF+'/store/flutterwave',platformBalance:num(wallet),pending});
+    const earned=(await db().ref('/creatorGifts').once('value')).val()||{};
+    const owed=Object.values(earned).reduce((t,e)=>t+valueOf(e.held),0);
+    res.json({ok:true,owed,hasKey:!!k.secret,hasHash:!!k.hash,test:k.secret.includes('_TEST'),webhook:SELF+'/store/flutterwave',platformBalance:num(wallet),pending});
   }catch(e){fail(res,500,'fetch_failed');}
 });
 router.post('/admin/keys',requireAuth,ownerOnly,limit('keys',5),async(req,res)=>{
