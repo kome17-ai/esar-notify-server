@@ -124,6 +124,9 @@ router.post('/withdraw/initiate', requireAuth, async (req, res) => {
     time: Date.now()
   });
 
+  /* the list the owner pays from; phones cannot write here */
+  await db().ref(`/withdrawals/${ref.key}`).set({ uid: req.uid, amount, status: 'pending', txn: ref.key, time: Date.now() });
+
   res.json({ ok: true, transactionId: ref.key });
 });
 

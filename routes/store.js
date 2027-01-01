@@ -15,6 +15,14 @@ const WHOLE=['XAF','XOF','UGX','RWF','TZS'];
 const AUTHOR_KEYS=['author_uid','authorUid','authorId','userId','user_id','uid','poster'];
 const ID_RE=/^[A-Za-z0-9_-]{1,100}$/;
 const db=()=>admin.database();
+const SELF=process.env.SERVER_URL||'https://esar-notify-server.onrender.com';
+const ADMIN_UIDS=String(process.env.ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean);
+const ADMIN_EMAILS=String(process.env.ADMIN_EMAILS||'komesammuel@gmail.com').toLowerCase().split(',').map(x=>x.trim());
+/* the Flutterwave keys: typed by the owner on the website, kept where no phone or browser can read them */
+async function keys(){
+  const k=(await db().ref('/serverSecrets/flutterwave').once('value')).val()||{};
+  return{secret:k.secret||process.env.FLUTTERWAVE_SECRET_KEY||'',hash:k.hash||process.env.FLUTTERWAVE_SECRET_HASH||''};
+}
 const num=v=>Number.isFinite(Number(v))?Number(v):0;
 const fail=(res,status,error)=>res.status(status).json({ok:false,error});
 
@@ -23,7 +31,8 @@ async function requireAuth(req,res,next){
     const h=req.headers.authorization||'';
     if(!h.startsWith('Bearer '))return fail(res,401,'authentication_required');
     const d=await admin.auth().verifyIdToken(h.substring(7),true);
-    req.uid=d.uid;req.email=d.email||'';next();
+    req.uid=d.uid;req.email=d.email||'';
+    req.owner=ADMIN_UIDS.includes(d.uid)||(d.email_verified===true&&ADMIN_EMAILS.includes(String(d.email||'').toLowerCase()));next();
   }catch(e){return fail(res,401,'invalid_token');}
 }
 const hits=new Map();
@@ -62,7 +71,7 @@ const payError=(res,e,other)=>e.message==='insufficient_balance'?fail(res,402,'i
 router.get('/config',requireAuth,async(req,res)=>{
   try{
     const u=(await db().ref('/users/'+req.uid).once('value')).val()||{};
-    res.json({ok:true,gifts:GIFTS,plans:PLANS,hostShare:HOST_SHARE,topup:!!process.env.FLUTTERWAVE_SECRET_KEY,
+    res.json({ok:true,gifts:GIFTS,plans:PLANS,hostShare:HOST_SHARE,topup:!!(await keys()).secret,owner:req.owner,
       balance:num(u.esarPay&&u.esarPay.balance),verified:u.verified===true||u.isVerified===true,verifiedUntil:num(u.verifiedUntil)});
   }catch(e){fail(res,500,'fetch_failed');}
 });
@@ -152,14 +161,14 @@ async function flw(path,body){
   const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),20000);
   try{
     const r=await fetch('https://api.flutterwave.com/v3'+path,{method:body?'POST':'GET',signal:ctl.signal,
-      headers:{Authorization:'Bearer '+process.env.FLUTTERWAVE_SECRET_KEY,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+      headers:{Authorization:'Bearer '+(await keys()).secret,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
     const j=await r.json();
     if(!r.ok||j.status!=='success')throw new Error('provider_'+(j.message||r.status));
     return j.data;
   }finally{clearTimeout(t);}
 }
 router.post('/topup',requireAuth,limit('topup',5),async(req,res)=>{
-  if(!process.env.FLUTTERWAVE_SECRET_KEY)return fail(res,503,'topup_not_ready');
+  if(!(await keys()).secret)return fail(res,503,'topup_not_ready');
   const xaf=Math.floor(num(req.body.amount));
   if(xaf<500||xaf>1000000)return fail(res,400,'invalid_amount');
   try{
@@ -171,7 +180,7 @@ router.post('/topup',requireAuth,limit('topup',5),async(req,res)=>{
     const ref=db().ref('/topups').push(),txRef='esar'+ref.key.replace(/[^A-Za-z0-9]/g,'');
     await db().ref('/topups/'+txRef).set({uid:req.uid,xaf,pay,currency,status:'pending',createdAt:Date.now()});
     const u=(await db().ref('/users/'+req.uid).once('value')).val()||{};
-    const data=await flw('/payments',{tx_ref:txRef,amount:pay,currency,redirect_url:SITE,
+    const data=await flw('/payments',{tx_ref:txRef,amount:pay,currency,redirect_url:req.body.from==='app'?SELF+'/store/return':SITE,
       customer:{email:req.email||u.email,name:u.fullname||'Esar user',phonenumber:u.phone||''},
       customizations:{title:'EsarPay top up'}});
     res.json({ok:true,link:data.link,pay,currency});
@@ -194,7 +203,7 @@ async function credit(txId){
 }
 router.post('/topup/confirm',requireAuth,limit('confirm',10),async(req,res)=>{
   const txId=String(req.body.transactionId||'');
-  if(!/^\d{1,20}$/.test(txId)||!process.env.FLUTTERWAVE_SECRET_KEY)return fail(res,400,'invalid_request');
+  if(!/^\d{1,20}$/.test(txId)||!(await keys()).secret)return fail(res,400,'invalid_request');
   try{
     const r=await credit(txId);
     if(!r.ok)return fail(res,400,'payment_not_confirmed');
@@ -202,10 +211,72 @@ router.post('/topup/confirm',requireAuth,limit('confirm',10),async(req,res)=>{
   }catch(e){console.error('Confirm error:',e.message);fail(res,502,'confirm_failed');}
 });
 router.post('/flutterwave',async(req,res)=>{
-  const secret=process.env.FLUTTERWAVE_SECRET_HASH;
+  const secret=(await keys()).hash;
   if(!secret||req.headers['verif-hash']!==secret)return res.sendStatus(401);
   const id=req.body&&req.body.data&&req.body.data.id;
   try{if(/^\d{1,20}$/.test(String(id)))await credit(String(id));res.sendStatus(200);}
   catch(e){console.error('Webhook error:',e.message);res.sendStatus(500);}
 });
+/* where the app's payers land after paying */
+router.get('/return',async(req,res)=>{
+  const id=String(req.query.transaction_id||'');
+  let text='Payment was not completed.';
+  try{if(/^\d{1,20}$/.test(id)&&(await credit(id)).ok)text='Payment received. Your EsarPay is updated.';}
+  catch(e){console.error('Return error:',e.message);text='We are still checking your payment.';}
+  res.type('html').send('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font:18px system-ui;text-align:center;padding:60px 24px;background:#080b14;color:#fff"><h2>EsarPay</h2><p>'+text+'</p><p>You can go back to the Esar app.</p>');
+});
+
+/* ---------- withdrawals: only records written by this server are ever paid ---------- */
+router.post('/withdraw',requireAuth,limit('withdraw',3),async(req,res)=>{
+  const amount=Math.floor(num(req.body.amount)),clip=(v,n)=>String(v||'').trim().slice(0,n);
+  const account={type:clip(req.body.type,20),provider:clip(req.body.provider,60),number:clip(req.body.number,34),name:clip(req.body.name,80)};
+  if(amount<500||amount>1000000||!account.provider||!/^[+0-9A-Za-z -]{6,34}$/.test(account.number)||!account.name)return fail(res,400,'invalid_request');
+  const id=db().ref('/withdrawals').push().key;
+  try{
+    await walletChange(req.uid,'wdr_'+id,-amount,'withdrawal','Withdrawal to '+account.provider);
+    await db().ref('/users/'+req.uid+'/esarPay/transactions/wdr_'+id+'/status').set('pending');
+    await db().ref('/withdrawals/'+id).set({uid:req.uid,amount,account,status:'pending',txn:'wdr_'+id,time:Date.now()});
+    res.json({ok:true,id});
+  }catch(e){console.error('Withdraw error:',req.uid,id,e.message);payError(res,e,'withdraw_failed');}
+});
+const ownerOnly=(req,res,next)=>req.owner?next():fail(res,403,'admin_only');
+router.get('/admin',requireAuth,ownerOnly,async(req,res)=>{
+  try{
+    const k=await keys(),all=(await db().ref('/withdrawals').once('value')).val()||{};
+    const pending=await Promise.all(Object.entries(all).filter(([,w])=>w.status==='pending').slice(0,100).map(async([id,w])=>{
+      const u=(await db().ref('/users/'+w.uid).once('value')).val()||{};
+      return{id,amount:w.amount,time:w.time,account:w.account||null,name:u.fullname||'',phone:u.phone||'',email:u.email||''};
+    }));
+    const wallet=(await db().ref('/users/'+PLATFORM_UID+'/esarPay/balance').once('value')).val();
+    res.json({ok:true,hasKey:!!k.secret,hasHash:!!k.hash,test:k.secret.includes('_TEST'),webhook:SELF+'/store/flutterwave',platformBalance:num(wallet),pending});
+  }catch(e){fail(res,500,'fetch_failed');}
+});
+router.post('/admin/keys',requireAuth,ownerOnly,limit('keys',5),async(req,res)=>{
+  const secret=String(req.body.secretKey||'').trim(),hash=String(req.body.secretHash||'').trim(),change={};
+  if(secret&&!/^FLWSECK[A-Za-z0-9_-]{10,120}$/.test(secret))return fail(res,400,'bad_key');
+  if(hash&&(hash.length<12||hash.length>100))return fail(res,400,'bad_hash');
+  if(secret)change.secret=secret;
+  if(hash)change.hash=hash;
+  if(!secret&&!hash)return fail(res,400,'invalid_request');
+  try{await db().ref('/serverSecrets/flutterwave').update(change);res.json({ok:true});}
+  catch(e){fail(res,500,'save_failed');}
+});
+router.post('/admin/withdrawal',requireAuth,ownerOnly,async(req,res)=>{
+  const id=String(req.body.id||''),action=req.body.action;
+  if(!ID_RE.test(id)||!['paid','refunded'].includes(action))return fail(res,400,'invalid_request');
+  const ref=db().ref('/withdrawals/'+id);
+  try{
+    const w=(await ref.once('value')).val();
+    if(!w)return fail(res,404,'not_found');
+    const t=await ref.child('status').transaction(v=>v&&v!=='pending'?undefined:action);
+    if(!t.committed)return fail(res,409,'already_done');
+    if(action==='refunded'){
+      try{await walletChange(w.uid,'wdr_'+id+'_refund',w.amount,'withdrawal_refund','Withdrawal returned');}
+      catch(e){await ref.child('status').set('pending');throw e;}
+    }
+    await db().ref('/users/'+w.uid+'/esarPay/transactions/'+(w.txn||id)+'/status').set(action==='paid'?'completed':'failed');
+    res.json({ok:true});
+  }catch(e){console.error('Withdrawal update error:',id,e.message);fail(res,500,'update_failed');}
+});
+
 module.exports=router;
