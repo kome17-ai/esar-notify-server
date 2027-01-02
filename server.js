@@ -34,6 +34,7 @@ app.use('/store', require('./routes/store'));
 app.use('/privacy', require('./routes/privacy'));
 app.use('/jobs', require('./routes/jobs'));
 app.use('/finder', require('./routes/finder'));
+app.use('/lang', require('./routes/lang'));
 const SITE_STYLE = `
   * { margin:0; padding:0; box-sizing:border-box; }
   body { font-family:'Inter',-apple-system,sans-serif; background:#0b0f0d; color:#eaf5ef; line-height:1.6; }

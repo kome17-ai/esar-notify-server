@@ -396,7 +396,7 @@ router.post('/topup',requireAuth,limit('topup',5),async(req,res)=>{
       customer:{email:req.email||u.email,name:u.fullname||'Esar user',phonenumber:u.phone||''},
       customizations:{title:'EsarPay top up',logo:new URL('assets/logo.png',SITE).href}});
     res.json({ok:true,link:data.link,pay,currency});
-  }catch(e){console.error('Topup error:',req.uid,e.message);fail(res,502,'topup_failed');}
+  }catch(e){console.error('Topup error:',req.uid,e.message);fail(res,502,req.owner?('Payment provider: '+String(e.message)).slice(0,200):'topup_failed');}
 });
 /* money is added only after Flutterwave itself confirms this exact payment */
 async function credit(txId){
