@@ -273,7 +273,9 @@ const PAID=['PAID','COMPLETED','SUCCEEDED','SUCCESSFUL','SUCCESS'];
 const DEAD=['FAILED','CANCELLED','CANCELED','EXPIRED'];
 async function fluideKeys(){
   const k=(await db().ref('/serverSecrets/fluide').once('value')).val()||{};
-  return{apiKey:k.apiKey||'',apiSecret:k.apiSecret||'',mode:k.mode==='live'?'live':'test'};
+  const env=n=>String(process.env[n]||'').trim();
+  return{apiKey:env('FLUIDE_API_KEY')||k.apiKey||'',apiSecret:env('FLUIDE_API_SECRET')||k.apiSecret||'',
+    mode:(env('FLUIDE_MODE').toLowerCase()||k.mode)==='live'?'live':'test'};
 }
 /* test money must never become real balance for the public: in test mode only the owner may pay */
 async function payState(owner){
