@@ -31,6 +31,7 @@ app.use('/promotion', require('./routes/promotion'));
 app.use('/currency', require('./routes/currency'));
 app.use('/music', require('./routes/music'));
 app.use('/store', require('./routes/store'));
+app.use('/privacy', require('./routes/privacy'));
 app.use('/jobs', require('./routes/jobs'));
 app.use('/finder', require('./routes/finder'));
 const SITE_STYLE = `
