@@ -16,6 +16,7 @@ app.use((req,res,next)=>{res.set('Access-Control-Allow-Origin','*');res.set('Acc
 app.use('/ai', require('./ai'));
 app.use('/auth', require('./auth'));
 app.use('/football', require('./football'));
+app.use('/wa', require('./routes/wa'));
 app.use(express.json());
 app.use(express.static('public', { extensions: ['html'] }));
 app.get('/robots.txt', (req, res) => {

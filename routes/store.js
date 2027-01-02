@@ -592,3 +592,7 @@ router.post('/admin/withdrawal',requireAuth,ownerOnly,async(req,res)=>{
 });
 
 module.exports=router;
+router.checkPin=checkPin;
+router.walletChange=walletChange;
+router.payState=payState;
+router.PLATFORM_UID=PLATFORM_UID;

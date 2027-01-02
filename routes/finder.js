@@ -2,6 +2,10 @@ const express=require('express');
 const router=express.Router();
 const admin=require('firebase-admin');
 const crypto=require('crypto');
+const store=require('./store');
+const FEE=Math.min(0.5,Math.max(0,process.env.FINDER_FEE===undefined?0.05:Number(process.env.FINDER_FEE)||0));
+const FEATURE_PRICE=Math.max(1,Math.round(Number(process.env.FINDER_FEATURE_PRICE)||5000));
+const HOUR=3600000;
 const db=()=>admin.database();
 const ADMIN_UIDS=String(process.env.ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean);
 const ADMIN_EMAILS=String('komesamuelkwelle@gmail.com,komesammuel@gmail.com,'+(process.env.ADMIN_EMAILS||'')).toLowerCase().split(',').map(x=>x.trim());
@@ -40,7 +44,7 @@ function trust(p){
   const weeks=Math.min(10,Math.floor((Date.now()-(p.verifiedAt||Date.now()))/(7*DAY)));
   return Math.max(0,Math.min(100,60+Math.round(30*fresh)+weeks-15*Object.keys(p.reports||{}).length));
 }
-const card=(id,p,items)=>({id,name:p.name,town:p.town,address:p.address,phone:p.phone,whatsapp:p.whatsapp||'',lat:p.lat||0,lng:p.lng||0,trust:trust(p),items});
+const card=(id,p,items)=>({id,name:p.name,town:p.town,address:p.address,phone:p.phone,whatsapp:p.whatsapp||'',lat:p.lat||0,lng:p.lng||0,trust:trust(p),featured:(p.featuredUntil||0)>Date.now(),items});
 
 router.get('/search',requireAuth,limit('search',40),run(async(req,res)=>{
   const q=norm(req.query.q),town=norm(req.query.town);
@@ -54,13 +58,14 @@ router.get('/search',requireAuth,limit('search',40),run(async(req,res)=>{
     list.push(card(id,p,items.slice(0,q?10:6)));
   }
   const rank=c=>c.items.some(i=>i.inStock&&i.fresh)?2:c.items.some(i=>i.inStock)?1:0;
-  list.sort((a,b)=>rank(b)-rank(a)||b.trust-a.trust);
-  res.json({ok:true,list:list.slice(0,50),owner:req.owner});
+  list.sort((a,b)=>rank(b)-rank(a)||b.featured-a.featured||b.trust-a.trust);
+  res.json({ok:true,list:list.slice(0,50),owner:req.owner,pay:(await store.payState(req.owner)).open});
 }));
 
 router.get('/mine',requireAuth,run(async(req,res)=>{
   const p=await read('/finder/pharmacies/'+req.uid);
-  res.json({ok:true,pharmacy:p?{...card(req.uid,p,stockList(p).sort((a,b)=>a.name.localeCompare(b.name))),status:p.status,licence:p.licence}:null,owner:req.owner});
+  res.json({ok:true,pharmacy:p?{...card(req.uid,p,stockList(p).sort((a,b)=>a.name.localeCompare(b.name))),status:p.status,licence:p.licence,featuredUntil:p.featuredUntil||0}:null,owner:req.owner,
+    pay:(await store.payState(req.owner)).open,featurePrice:FEATURE_PRICE,fee:FEE,whatsappBot:String(process.env.WHATSAPP_NUMBER||'').replace(/\D/g,'')});
 }));
 
 router.post('/pharmacy',requireAuth,limit('pharmacy',5),run(async(req,res)=>{
@@ -77,14 +82,27 @@ router.post('/pharmacy',requireAuth,limit('pharmacy',5),run(async(req,res)=>{
   res.json({ok:true,status:next.status});
 }));
 
+async function setStock(uid,rawName,rawPrice,inStock){
+  const ref=db().ref('/finder/pharmacies/'+uid),p=(await ref.once('value')).val(),name=text(rawName,80);
+  if(!p||!name)return'';
+  const id=crypto.createHash('sha256').update(norm(name)).digest('hex').slice(0,20),old=(p.stock||{})[id];
+  if(!old&&Object.keys(p.stock||{}).length>=500)return'';
+  const price=rawPrice===undefined?old&&old.price||0:Math.max(0,Math.min(10000000,Math.round(Number(rawPrice)||0)));
+  await ref.child('stock/'+id).set({name,price,inStock,confirmedAt:Date.now()});
+  return name;
+}
+async function confirmAll(uid){
+  const p=await read('/finder/pharmacies/'+uid);
+  if(!p)return false;
+  const change={},now=Date.now();
+  for(const id of Object.keys(p.stock||{}))change['stock/'+id+'/confirmedAt']=now;
+  if(Object.keys(change).length)await db().ref('/finder/pharmacies/'+uid).update(change);
+  return true;
+}
 router.post('/stock',requireAuth,limit('stock',60),run(async(req,res)=>{
-  const ref=db().ref('/finder/pharmacies/'+req.uid),p=(await ref.once('value')).val();
-  if(!p)return fail(res,404,'no_pharmacy');
-  const b=req.body||{},name=text(b.name,80),price=Math.max(0,Math.min(10000000,Math.round(Number(b.price)||0)));
-  if(!name)return fail(res,400,'fill_all_fields');
-  const id=crypto.createHash('sha256').update(norm(name)).digest('hex').slice(0,20);
-  if(!(p.stock||{})[id]&&Object.keys(p.stock||{}).length>=500)return fail(res,400,'list_full');
-  await ref.child('stock/'+id).set({name,price,inStock:b.inStock===true,confirmedAt:Date.now()});
+  const b=req.body||{};
+  if(!(await read('/finder/pharmacies/'+req.uid)))return fail(res,404,'no_pharmacy');
+  if(!(await setStock(req.uid,b.name,b.price,b.inStock===true)))return fail(res,400,'fill_all_fields');
   res.json({ok:true});
 }));
 router.post('/stock/delete',requireAuth,limit('stockdel',60),run(async(req,res)=>{
@@ -94,11 +112,7 @@ router.post('/stock/delete',requireAuth,limit('stockdel',60),run(async(req,res)=
   res.json({ok:true});
 }));
 router.post('/confirm',requireAuth,limit('confirm',5),run(async(req,res)=>{
-  const p=await read('/finder/pharmacies/'+req.uid);
-  if(!p)return fail(res,404,'no_pharmacy');
-  const change={},now=Date.now();
-  for(const id of Object.keys(p.stock||{}))change['stock/'+id+'/confirmedAt']=now;
-  if(Object.keys(change).length)await db().ref('/finder/pharmacies/'+req.uid).update(change);
+  if(!(await confirmAll(req.uid)))return fail(res,404,'no_pharmacy');
   res.json({ok:true});
 }));
 
@@ -213,4 +227,127 @@ router.get('/passport',requireAuth,limit('passport',30),run(async(req,res)=>{
   res.json({ok:true,name:await nameOf(uid),since,score:items.reduce((n,i)=>n+i.points,0),items});
 }));
 
+const reqOk=v=>/^[A-Za-z0-9_-]{8,64}$/.test(String(v||''));
+async function pinOk(req,res){
+  const bad=await store.checkPin(req.uid,String(req.body.pin||''));
+  if(bad)fail(res,403,bad);
+  return!bad;
+}
+const platform=(key,amount,type,description)=>amount>0?store.walletChange(store.PLATFORM_UID,key,amount,type,description):null;
+
+router.post('/feature',requireAuth,limit('feature',5),run(async(req,res)=>{
+  if(!(await store.payState(req.owner)).open)return fail(res,403,'pay_closed');
+  const ref=db().ref('/finder/pharmacies/'+req.uid),p=(await ref.once('value')).val();
+  if(!p||p.status!=='approved'||req.uid===store.PLATFORM_UID)return fail(res,403,'not_approved');
+  if(!reqOk(req.body.requestId))return fail(res,400,'invalid_request');
+  const key='ff_'+req.body.requestId;
+  if(!(p.featureKeys||{})[key]){
+    if(!(await pinOk(req,res)))return;
+    try{await store.walletChange(req.uid,key,-FEATURE_PRICE,'finder_feature','Featured pharmacy, 30 days');}
+    catch(e){if(e.message==='insufficient_balance')return fail(res,402,'insufficient_balance');throw e;}
+    await platform(key+'_'+req.uid,FEATURE_PRICE,'finder_income','Featured pharmacy '+p.name);
+    await ref.transaction(v=>{
+      if(!v||(v.featureKeys||{})[key])return v;
+      v.featureKeys={...v.featureKeys,[key]:true};
+      v.featuredUntil=Math.max(Date.now(),v.featuredUntil||0)+30*DAY;
+      return v;
+    });
+  }
+  res.json({ok:true});
+}));
+
+const orderRef=id=>db().ref('/finder/orders/'+id);
+async function move(id,from,to,more){
+  const r=await orderRef(id).transaction(o=>{
+    if(!o)return o;
+    if(!from.includes(o.status))return;
+    return{...o,...more,status:to};
+  });
+  const o=r.snapshot.val();
+  return r.committed&&o&&o.status===to?o:null;
+}
+async function refund(id,from,reason){
+  const o=await move(id,[...from,'refunding'],'refunding',{reason});
+  if(!o)return false;
+  await store.walletChange(o.buyer,'fo_'+id+'_back',o.amount,'finder_refund','Refund: '+o.item);
+  await orderRef(id).update({status:'refunded'});
+  await tell(o.buyer,o.pharmacy,o.pharmacyName,'Your money for '+o.item+' is back in EsarPay');
+  return true;
+}
+async function sweep(){
+  const all=await read('/finder/orders')||{},now=Date.now();
+  for(const [id,o] of Object.entries(all)){
+    try{
+      if(o.status==='refunding')await refund(id,[],o.reason);
+      else if(o.status==='waiting'&&now-o.createdAt>24*HOUR)await refund(id,['waiting'],'expired');
+      else if(o.status==='accepted'&&now-o.acceptedAt>48*HOUR)await refund(id,['accepted'],'expired');
+      else if(o.status==='paying'&&now-o.createdAt>600000){
+        if(await read('/users/'+o.buyer+'/esarPay/marketplaceLedger/fo_'+id))await move(id,['paying'],'waiting');
+        else await orderRef(id).remove();
+      }
+    }catch(e){console.error('Finder order error:',id,e.message);}
+  }
+}
+setInterval(()=>sweep().catch(e=>console.error('Finder sweep:',e.message)),HOUR).unref();
+
+router.post('/order',requireAuth,limit('order',8),run(async(req,res)=>{
+  const b=req.body||{},shop=String(b.pharmacyId||''),itemId=String(b.itemId||''),qty=Math.floor(Number(b.qty));
+  if(!ID_RE.test(shop)||!ID_RE.test(itemId)||!(qty>=1&&qty<=20)||!reqOk(b.requestId))return fail(res,400,'invalid_request');
+  if(!(await store.payState(req.owner)).open)return fail(res,403,'pay_closed');
+  const id=crypto.createHash('sha256').update(req.uid+':'+b.requestId).digest('hex').slice(0,24);
+  if(await read('/finder/orders/'+id))return res.json({ok:true});
+  const p=await read('/finder/pharmacies/'+shop),i=p&&(p.stock||{})[itemId];
+  if(!p||p.status!=='approved'||shop===req.uid||req.uid===store.PLATFORM_UID)return fail(res,404,'not_found');
+  if(!i||!i.inStock||!i.price||Date.now()-i.confirmedAt>=DAY)return fail(res,409,'not_available');
+  if(!(await pinOk(req,res)))return;
+  const amount=i.price*qty,buyerName=await nameOf(req.uid);
+  await orderRef(id).set({buyer:req.uid,buyerName,pharmacy:shop,pharmacyName:p.name,item:i.name,qty,amount,fee:Math.round(amount*FEE),status:'paying',code:String(crypto.randomInt(100000,1000000)),tries:0,createdAt:Date.now()});
+  try{await store.walletChange(req.uid,'fo_'+id,-amount,'finder_order','Reserved: '+i.name+' at '+p.name);}
+  catch(e){if(e.message!=='insufficient_balance')throw e;await orderRef(id).remove();return fail(res,402,'insufficient_balance');}
+  await move(id,['paying'],'waiting');
+  await tell(shop,req.uid,buyerName,'New reservation: '+qty+' x '+i.name);
+  res.json({ok:true});
+}));
+
+router.get('/orders',requireAuth,limit('orders',30),run(async(req,res)=>{
+  await sweep();
+  const all=Object.entries(await read('/finder/orders')||{}).filter(([,o])=>o.status!=='paying').sort((a,b)=>b[1].createdAt-a[1].createdAt);
+  const view=(id,o)=>({id,item:o.item,qty:o.qty,amount:o.amount,status:o.status,reason:o.reason||'',createdAt:o.createdAt});
+  res.json({ok:true,
+    bought:all.filter(([,o])=>o.buyer===req.uid).slice(0,30).map(([id,o])=>({...view(id,o),pharmacyName:o.pharmacyName,...(['waiting','accepted'].includes(o.status)?{code:o.code}:{})})),
+    sold:all.filter(([,o])=>o.pharmacy===req.uid).slice(0,30).map(([id,o])=>({...view(id,o),buyerName:o.buyerName,youGet:o.amount-o.fee}))});
+}));
+
+router.post('/order/act',requireAuth,limit('orderact',20),run(async(req,res)=>{
+  const id=String(req.body.id||''),action=req.body.action;
+  if(!ID_RE.test(id))return fail(res,400,'invalid_request');
+  const o=await read('/finder/orders/'+id);
+  if(!o||(o.buyer!==req.uid&&o.pharmacy!==req.uid))return fail(res,404,'not_found');
+  const seller=o.pharmacy===req.uid;
+  let done=false;
+  if(action==='cancel'&&!seller)done=await refund(id,['waiting'],'cancelled');
+  else if(action==='decline'&&seller)done=await refund(id,['waiting','accepted'],'declined');
+  else if(action==='accept'&&seller){
+    done=!!(await move(id,['waiting'],'accepted',{acceptedAt:Date.now()}));
+    if(done)await tell(o.buyer,req.uid,o.pharmacyName,'Reservation accepted: '+o.item+'. Show your code when you collect it.');
+  }else if(action==='collect'&&seller){
+    if(!['accepted','releasing'].includes(o.status))return fail(res,409,'order_changed');
+    const t=await orderRef(id).child('tries').transaction(n=>(n||0)+1);
+    if(t.snapshot.val()>10)return fail(res,429,'too_many_requests');
+    if(String(req.body.code||'').trim()!==o.code)return fail(res,403,'wrong_code');
+    const paid=await move(id,['accepted','releasing'],'releasing');
+    if(paid){
+      await store.walletChange(paid.pharmacy,'fo_'+id+'_out',paid.amount-paid.fee,'finder_sale','Sale: '+paid.item);
+      await platform('fo_'+id+'_fee',paid.fee,'finder_income','Fee on reservation '+id);
+      await orderRef(id).update({status:'done'});
+      await tell(paid.buyer,req.uid,paid.pharmacyName,'Collected: '+paid.item);
+      done=true;
+    }
+  }else return fail(res,400,'invalid_request');
+  if(!done)return fail(res,409,'order_changed');
+  res.json({ok:true});
+}));
+
+router.setStock=setStock;
+router.confirmAll=confirmAll;
 module.exports=router;
