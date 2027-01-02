@@ -30,6 +30,7 @@ app.use('/promotion', require('./routes/promotion'));
 app.use('/currency', require('./routes/currency'));
 app.use('/music', require('./routes/music'));
 app.use('/store', require('./routes/store'));
+app.use('/finder', require('./routes/finder'));
 const SITE_STYLE = `
   * { margin:0; padding:0; box-sizing:border-box; }
   body { font-family:'Inter',-apple-system,sans-serif; background:#0b0f0d; color:#eaf5ef; line-height:1.6; }
